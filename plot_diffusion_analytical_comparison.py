@@ -132,8 +132,11 @@ def plot_comparison(results, T: float, output_path: Path) -> None:
     figure.suptitle("Analytical solution and FEM errors across mesh refinements", fontsize=15)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(output_path, dpi=220)
+    eps_path = output_path.with_suffix(".eps")
+    figure.savefig(eps_path, format="eps", bbox_inches="tight")
     plt.close(figure)
     print(f"Saved analytical/FEM comparison to {output_path}")
+    print(f"Saved analytical/FEM comparison to {eps_path}")
 
 
 def main() -> None:

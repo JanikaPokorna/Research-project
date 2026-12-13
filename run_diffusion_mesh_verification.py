@@ -203,29 +203,64 @@ def run_verification(T: float, dt: float, output_dir: str | Path):
 
     fig, (profile_axis, error_axis) = plt.subplots(1, 2, figsize=(13, 5), constrained_layout=True)
     x_line = np.linspace(0.0, 1.0, 301)
+    exact_profile = exact_solution(x_line, T)
     profile_axis.plot(
         x_line,
-        exact_solution(x_line, T),
+        exact_profile,
         color="black",
         linewidth=2.5,
         label="Analytical solution",
     )
+    profile_errors = []
+    profile_colors = []
     for result in results:
         mesh = result["mesh_object"]
         triangulation = Triangulation(mesh.p[0], mesh.p[1], triangles=mesh.t.T)
         profile = LinearTriInterpolator(triangulation, result["solution"])
         profile_values = profile(x_line, np.full_like(x_line, 0.5))
-        profile_axis.plot(
+        profile_line, = profile_axis.plot(
             x_line,
             profile_values,
             linewidth=1.2,
             label=f"{result['vertices']} vertices",
         )
+        profile_errors.append(np.asarray(profile_values) - exact_profile)
+        profile_colors.append(profile_line.get_color())
+    finest_error = profile_errors[-1]
+    peak_index = int(np.argmax(np.abs(finest_error)))
+    zoom_width = 0.2
+    zoom_left = min(max(x_line[peak_index] - zoom_width / 2.0, 0.0), 1.0 - zoom_width)
+    zoom_right = zoom_left + zoom_width
+    zoom_mask = (x_line >= zoom_left) & (x_line <= zoom_right)
+    zoom_errors = np.concatenate([error[zoom_mask] for error in profile_errors])
+    error_min = min(float(zoom_errors.min()), 0.0)
+    error_max = max(float(zoom_errors.max()), 0.0)
+    error_padding = max((error_max - error_min) * 0.12, np.finfo(float).eps)
+
+    profile_axis.axvspan(zoom_left, zoom_right, color="#8da8b8", alpha=0.12, zorder=0)
     profile_axis.set_title(f"Solution along y = 0.5 at t = {T:g}")
     profile_axis.set_xlabel("x")
     profile_axis.set_ylabel("u(x, 0.5, t)")
-    profile_axis.grid(True, alpha=0.25)
-    profile_axis.legend(fontsize=8)
+    profile_axis.grid(False)
+    profile_axis.legend(loc="upper right", fontsize=7)
+    profile_inset = profile_axis.inset_axes([0.08, 0.08, 0.48, 0.40])
+    profile_inset.set_facecolor("white")
+    for error, color, result in zip(profile_errors, profile_colors, results):
+        profile_inset.plot(
+            x_line,
+            error,
+            color=color,
+            linewidth=1.1,
+            label=f"{result['vertices']} vertices",
+        )
+    profile_inset.axhline(0.0, color="black", linewidth=0.7, linestyle="--")
+    profile_inset.set_xlim(zoom_left, zoom_right)
+    profile_inset.set_ylim(error_min - error_padding, error_max + error_padding)
+    profile_inset.set_title("Zoom: FEM − analytical", fontsize=8)
+    profile_inset.set_xlabel("x", fontsize=7)
+    profile_inset.set_ylabel("solution error", fontsize=7)
+    profile_inset.tick_params(labelsize=7)
+    profile_inset.grid(False)
 
     mesh_sizes = np.array([result["h_max"] for result in results])
     errors = np.array([result["l2_error"] for result in results])
@@ -250,8 +285,65 @@ def run_verification(T: float, dt: float, output_dir: str | Path):
         f"Transient diffusion verification (implicit Euler, dt scales with h²; "
         f"dt16={dt:g}, T={T:g})"
     )
+    convergence_path = output_dir / "diffusion_convergence.png"
+    fig.savefig(convergence_path, dpi=200)
+    fig.savefig(convergence_path.with_suffix(".eps"), format="eps")
+    plt.close(fig)
+
+    error_fields = [
+        np.abs(
+            result["solution"]
+            - exact_solution(result["mesh_object"].p[0], result["time"])
+        )
+        for result in results
+    ]
+    color_max = max(float(error.max()) for error in error_fields)
+    if color_max <= 0.0:
+        color_max = 1.0
+    color_levels = np.linspace(0.0, color_max, 25)
+
+    fig, axes = plt.subplots(
+        2, 2, figsize=(11, 9), constrained_layout=True, sharex=True, sharey=True
+    )
+    axes = axes.ravel()
+    error_plot = None
+    for axis, result, error in zip(axes, results, error_fields):
+        mesh = result["mesh_object"]
+        triangulation = Triangulation(mesh.p[0], mesh.p[1], triangles=mesh.t.T)
+        error_plot = axis.tricontourf(
+            triangulation,
+            error,
+            levels=color_levels,
+            vmin=0.0,
+            vmax=color_max,
+            cmap="magma",
+            extend="max",
+        )
+        axis.set_aspect("equal")
+        axis.set_title(
+            f"{result['mesh']}: {result['vertices']:,} vertices\n"
+            f"max nodal error = {float(error.max()):.3e}"
+        )
+        axis.set_xlabel("x")
+        axis.set_ylabel("y")
+
+    if error_plot is None:
+        raise RuntimeError("No mesh error plots were generated.")
+
+    fig.colorbar(
+        error_plot,
+        ax=axes.tolist(),
+        label=r"$|u_h-u_{\mathrm{exact}}|$",
+        shrink=0.88,
+    )
+    fig.suptitle(
+        f"Transient diffusion absolute error at t={T:g} "
+        f"(implicit Euler, mesh-dependent $\\Delta t$)"
+    )
     figure_path = output_dir / "diffusion_mesh_verification.png"
     fig.savefig(figure_path, dpi=200)
+    eps_path = figure_path.with_suffix(".eps")
+    fig.savefig(eps_path, format="eps")
     plt.close(fig)
 
     for result in results:
@@ -262,7 +354,9 @@ def run_verification(T: float, dt: float, output_dir: str | Path):
             f"order={result['observed_order']:.3f}, "
             f"relative mass drift={result['relative_mass_drift']:.3e}"
         )
+    print(f"Saved convergence figure to {convergence_path} (+ .eps)")
     print(f"Saved verification figure to {figure_path}")
+    print(f"Saved verification figure to {eps_path}")
     print(f"Saved verification data to {csv_path}")
 
 

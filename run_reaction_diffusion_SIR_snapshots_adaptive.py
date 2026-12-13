@@ -6,14 +6,15 @@ from typing import cast
 import matplotlib
 matplotlib.use("Agg")
 from matplotlib.collections import LineCollection
-from matplotlib.pylab import beta
 import matplotlib.pyplot as plt
 from matplotlib.tri import Triangulation
 import numpy as np
 from scipy.sparse import diags
 from scipy.sparse.linalg import factorized
+from region_metrics import RegionHistory, plot_region_bands
 
 from diffusion_coefficients import (
+    DEFAULT_CORE_WIDTH,
     DEFAULT_D_EPSILON,
     DEFAULT_D_HIGH,
     DEFAULT_TRANSITION_WIDTH,
@@ -27,12 +28,32 @@ from skfem.models.poisson import mass
 
 from mesh_utils import load_gmsh_tri_with_boundary_groups
 
-DEFAULT_T = 7
+DEFAULT_T = 1000  # upper bound only: the run normally ends earlier via the stop criteria
 DEFAULT_DT = 1e-3
 DEFAULT_MIN_DT = 1e-8
+# Early stop. The population is normalised to 1, so these are fractions of the total.
+DEFAULT_EXTINCTION_TOL = 1e-6   # stop once total infected ∫I < this (after its peak)
+DEFAULT_STEADY_RATE_TOL = 1e-5  # or once ∫(|dS/dt| + |dI/dt| + |dR/dt|) < this (endemic equilibrium)
+DEFAULT_STOP_HOLD_TIME = 1.0    # a criterion must hold this long before the run stops
 DEFAULT_MESH = "hexagon_irregular_complex_very_refined.msh"
 DEFAULT_OUTPUT_DIR = "figures/reaction_diffusion_SIR_snapshots_adaptive"
 DEFAULT_FRACTION_OUTPUT_DIR = "figures/reaction_diffusion_SIR_recovered_fraction"
+MAX_SNAPSHOTS = 20
+# Centres of the Gaussian bumps in the default initial_conditions below.
+DEFAULT_EPICENTERS = ((0.25, 0.5), (0.75, 0.5))
+EPICENTER_STYLE = dict(
+    s=28, c="#8e24aa", edgecolors="white", linewidths=0.8, zorder=4,
+)
+
+
+def snapshot_grid(n_panels: int) -> tuple[int, int]:
+    """(rows, cols) for n snapshot panels: 2x3 up to six, then a near-square grid."""
+    if n_panels <= 3:
+        return 1, n_panels
+    if n_panels <= 6:
+        return 2, 3
+    cols = int(np.ceil(np.sqrt(n_panels)))
+    return int(np.ceil(n_panels / cols)), cols
 
 
 def initial_conditions(basis: Basis):
@@ -44,23 +65,16 @@ def initial_conditions(basis: Basis):
     # S0 = 1.0 - I0
     # R0 = np.zeros_like(x)
 
-    I_left = 0.1 * np.exp(-((x - 0.25) ** 2 + (y - 0.5) ** 2) / (2 * 0.05 ** 2))
-    I_right = 0.1 * np.exp(-((x - 0.75) ** 2 + (y - 0.5) ** 2) / (2 * 0.05 ** 2))
-    I0 = I_left + I_right
+    I0 = sum(
+        0.1 * np.exp(-((x - xc) ** 2 + (y - yc) ** 2) / (2 * 0.05 ** 2))
+        for xc, yc in DEFAULT_EPICENTERS
+    )
     S0 = 1.0 - I0
     R0 = np.zeros_like(x)
     return S0, I0, R0
 
 
 def reaction_terms(S, I, R, nu, beta, mu, gamma, eps=1e-12):
-    """Density-based nodewise reactions for the SIR model.
-
-    This matches the PDE system
-        dS/dt - div(D_S(x) grad S)  = mu N - beta SI/N - mu S,
-        dI/dt - div(D_I(x) grad I)  = beta SI/N - (gamma + mu) I,
-        dR/dt - div(D_R(x) grad R)  = gamma I - mu R,
-    with the current implementation using a local total population N = S + I + R + eps.
-    """
     N = S + I + R
     incidence = beta * S * I / np.maximum(N, eps)
 
@@ -106,6 +120,41 @@ def sample_snapshot_times(T, n_snapshots):
     return np.linspace(first_time, T, n_snapshots).tolist()
 
 
+class SnapshotBuffer:
+    """States on a uniform grid t_k = k * spacing, with bounded memory.
+
+    The end time is not known in advance when the run can stop early, so the
+    snapshots cannot be scheduled up front. When the buffer is full, every other
+    state is dropped and the spacing doubles, so it always covers [0, t]
+    roughly evenly. States are stored as float32 to save memory.
+    """
+
+    def __init__(self, spacing: float, capacity: int):
+        self.spacing = spacing
+        self.capacity = max(capacity, 4)
+        self.states: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        self.next_index = 0
+
+    @property
+    def next_time(self) -> float:
+        return self.next_index * self.spacing
+
+    def add(self, S, I, R) -> None:
+        self.states[self.next_index] = tuple(
+            field.astype(np.float32) for field in (S, I, R)
+        )
+        self.next_index += 1
+        if len(self.states) > self.capacity:
+            self.states = {k // 2: state for k, state in self.states.items() if k % 2 == 0}
+            self.spacing *= 2.0
+            self.next_index = (self.next_index + 1) // 2
+
+    def nearest(self, time: float):
+        index = min(self.states, key=lambda k: abs(k * self.spacing - time))
+        S, I, R = (field.astype(np.float64) for field in self.states[index])
+        return float(index * self.spacing), S, I, R
+
+
 def run_simulation(
     mesh_filename: str | None = None,
     T: float = DEFAULT_T,
@@ -117,22 +166,47 @@ def run_simulation(
     d_high: float = DEFAULT_D_HIGH,
     d_epsilon: float = DEFAULT_D_EPSILON,
     transition_width: float = DEFAULT_TRANSITION_WIDTH,
+    core_width: float = DEFAULT_CORE_WIDTH,
+    initial_condition_function: Callable = initial_conditions,
+    beta: float = 3.0,
+    gamma: float = 0.5,
+    mu: float = 0.0,
+    extinction_tol: float | None = DEFAULT_EXTINCTION_TOL,
+    steady_rate_tol: float | None = DEFAULT_STEADY_RATE_TOL,
+    stop_hold_time: float = DEFAULT_STOP_HOLD_TIME,
 ):
+    """Integrate up to T, or stop early once the epidemic is over.
+
+    Early stop (tolerance None disables a criterion), with population = 1:
+      extinction    ∫I < extinction_tol and ∫I below its peak (the outbreak has died out)
+      steady state  ∫(|dS/dt| + |dI/dt| + |dR/dt|) < steady_rate_tol, only if mu > 0
+                    (endemic equilibrium; with mu = 0 the outbreak always dies out, and a
+                    slow leak through a barrier must not be mistaken for a steady state)
+    The criterion must hold without a break for stop_hold_time.
+    """
     if T < 0.0:
         raise ValueError("T must be nonnegative.")
     if dt <= 0.0:
         raise ValueError("dt must be positive.")
     if min_dt <= 0.0 or min_dt > dt:
         raise ValueError("min_dt must be positive and no greater than dt.")
-    if n_snapshots < 1:
-        raise ValueError("n_snapshots must be at least 1.")
+    if not 1 <= n_snapshots <= MAX_SNAPSHOTS:
+        raise ValueError(f"n_snapshots must be between 1 and {MAX_SNAPSHOTS}.")
     if max_rejections < 0:
         raise ValueError("max_rejections must be nonnegative.")
+    if not all(np.isfinite(value) and value >= 0.0 for value in (beta, gamma, mu)):
+        raise ValueError("beta, gamma, and mu must be finite and nonnegative.")
+    for name, tol in (("extinction_tol", extinction_tol), ("steady_rate_tol", steady_rate_tol)):
+        if tol is not None and not (np.isfinite(tol) and tol > 0.0):
+            raise ValueError(f"{name} must be positive or None.")
+    if not (np.isfinite(stop_hold_time) and stop_hold_time >= 0.0):
+        raise ValueError("stop_hold_time must be finite and nonnegative.")
 
     msh_path = mesh_filename or str(Path(__file__).resolve().parent / DEFAULT_MESH)
     mesh, boundary_groups = load_gmsh_tri_with_boundary_groups(msh_path)
     interface_segments = get_interface_segments(mesh, boundary_groups)
     basis = Basis(mesh, ElementTriP1())
+    region_history = RegionHistory(mesh, boundary_groups)
 
     # Zero flux through the outer boundary: a closed population.
     boundary_fluxes = {
@@ -145,9 +219,6 @@ def run_simulation(
     M = diags(np.asarray(M.sum(axis=1)).ravel())
 
     nu = 0.0
-    beta = 3.0
-    mu = 0.0
-    gamma = 0.5
 
     def region_diffusion(x, y):
         return diffusion_function(
@@ -157,13 +228,14 @@ def run_simulation(
             D_high=d_high,
             D_epsilon=d_epsilon,
             transition_width=transition_width,
+            core_width=core_width,
         )
 
     DS = DI = DR = region_diffusion
     Kdiffusion = diffusion_matrix(basis, DS)
     KS = KI = KR = Kdiffusion
 
-    S, I, R = initial_conditions(basis)
+    S, I, R = initial_condition_function(basis)
     ones = np.ones(basis.N)
     initial_total = float(ones @ (M @ (S + I + R)))
 
@@ -176,28 +248,34 @@ def run_simulation(
 
     print("Initial total population:",
       float(ones @ (M @ (S + I + R))))
+    region_history.record(0.0, S, I, R)
     picard_maxit = 20
     picard_tol = 1e-8
     positivity_tol = 1e-12
 
-    target_times = sample_snapshot_times(T, n_snapshots)
-    snapshots = []
-    target_index = 0
-    if target_times[0] == 0.0:
-        snapshots.append((0.0, S.copy(), I.copy(), R.copy()))
-        target_index = 1
+    # The end time is unknown when stopping early: keep the early snapshot exactly
+    # and an evenly thinned record of states, then pick snapshots once the run ends.
+    first_snapshot_time = sample_snapshot_times(T, max(n_snapshots, 2))[0]
+    first_snapshot = (0.0, S.copy(), I.copy(), R.copy())
+    snapshot_buffer = SnapshotBuffer(spacing=min(0.01, T) if T > 0.0 else 1.0,
+                                     capacity=8 * n_snapshots)
+    snapshot_buffer.add(S, I, R)
+
+    infected_peak = float(ones @ (M @ I))
+    stop_condition_since = None
+    stop_reason = None
 
     current_time = 0.0
     dt_current = dt
     step_number = 0
+    solver_cache = {}
     while current_time < T:
-        next_target = target_times[target_index] if target_index < len(target_times) else T
-        proposed_dt = min(dt_current, T - current_time, next_target - current_time)
+        landing_times = [T, snapshot_buffer.next_time]
+        if current_time < first_snapshot_time:
+            landing_times.append(first_snapshot_time)
+        next_target = min(landing_times)
+        proposed_dt = min(dt_current, next_target - current_time)
         if proposed_dt <= 0.0:
-            if target_index < len(target_times) and abs(current_time - next_target) <= 1e-12:
-                snapshots.append((float(current_time), S.copy(), I.copy(), R.copy()))
-                target_index += 1
-                continue
             break
 
         trial_dt = proposed_dt
@@ -207,8 +285,12 @@ def run_simulation(
 
         while not accepted:
             failure_reason = "unknown failure"
-            system_matrix = (M / trial_dt) + Kdiffusion
-            solve_system = factorized(system_matrix.tocsc())
+            solve_system = solver_cache.get(trial_dt)
+            if solve_system is None:
+                if len(solver_cache) >= 8:
+                    solver_cache.clear()  # bound memory: each entry stores a full LU factorisation
+                solve_system = factorized(((M / trial_dt) + Kdiffusion).tocsc())
+                solver_cache[trial_dt] = solve_system
 
             rhsS_base = (M @ S) / trial_dt
             rhsI_base = (M @ I) / trial_dt
@@ -267,17 +349,28 @@ def run_simulation(
                     break
 
             if converged:
+                change_rate = sum(
+                    float(ones @ (M @ np.abs(new - old)))
+                    for new, old in ((Sk, S), (Ik, I), (Rk, R))
+                ) / trial_dt
                 S, I, R = Sk, Ik, Rk
                 accepted = True
                 step_number += 1
-                current_time = min(current_time + trial_dt, T)
+                new_time = current_time + trial_dt
+                if abs(new_time - next_target) <= 1e-12 * max(1.0, next_target):
+                    new_time = next_target  # land exactly on snapshot grid times
+                current_time = min(new_time, T)
+                region_history.record(current_time, S, I, R)
                 if rejections:
                     print(
                         f"Accepted t={current_time:.6f} with dt={trial_dt:.3e} "
                         f"after {rejections} rejected attempt(s); "
                         f"Picard iterations={iteration + 1}."
                     )
-                dt_current = min(dt, trial_dt * 1.25)
+                if rejections:
+                    dt_current = min(dt, trial_dt * 1.25)
+                else:
+                    dt_current = min(dt, dt_current * 1.25)
                 continue
 
             if failure_reason == "unknown failure":
@@ -304,26 +397,91 @@ def run_simulation(
                 f"dt={trial_dt:.3e} ({failure_reason})."
             )
 
-        while (
-            target_index < len(target_times)
-            and current_time >= target_times[target_index] - 1e-12
-        ):
-            snapshots.append((float(current_time), S.copy(), I.copy(), R.copy()))
-            target_index += 1
+        if first_snapshot[0] == 0.0 and current_time >= first_snapshot_time:
+            first_snapshot = (float(current_time), S.copy(), I.copy(), R.copy())
+        if current_time >= snapshot_buffer.next_time:
+            snapshot_buffer.add(S, I, R)
 
         if step_number % 1000 == 0:
             print(f"Accepted step {step_number}, t={current_time:.6f}, dt-next={dt_current:.3e}")
+
+        infected_total = float(ones @ (M @ I))
+        infected_peak = max(infected_peak, infected_total)
+        reason = None
+        if (extinction_tol is not None and infected_total < extinction_tol
+                and infected_total < infected_peak):
+            reason = f"epidemic died out (total infected {infected_total:.3e} < {extinction_tol:.1e})"
+        elif steady_rate_tol is not None and mu > 0.0 and change_rate < steady_rate_tol:
+            reason = f"steady state reached (rate of change {change_rate:.3e} < {steady_rate_tol:.1e})"
+        if reason is None:
+            stop_condition_since = None
+        else:
+            if stop_condition_since is None:
+                stop_condition_since = current_time
+            if current_time - stop_condition_since >= stop_hold_time:
+                stop_reason = reason
+                break
+
+    if stop_reason is not None:
+        print(f"Stopped early at t={current_time:.6f} after {step_number} steps: {stop_reason}.")
+    else:
+        print(f"Reached T={T:g} after {step_number} steps without meeting a stop criterion.")
+
+    final_state = (float(current_time), S.copy(), I.copy(), R.copy())
+    if n_snapshots == 1 or current_time == 0.0:
+        snapshots = [final_state]
+    else:
+        middle_times = np.linspace(first_snapshot[0], current_time, n_snapshots)[1:-1]
+        snapshots = [first_snapshot]
+        snapshots += [snapshot_buffer.nearest(time) for time in middle_times]
+        snapshots.append(final_state)
+
     final_total = float(ones @ (M @ (S + I + R)))
     print(f"Final total population: {final_total:.12f}")
     print(f"Change in total population: {final_total - 1.0:.3e}")
-    return mesh, snapshots
+    return mesh, snapshots, region_history
+
+def add_stop_arguments(parser: argparse.ArgumentParser) -> None:
+    """CLI options for the early-stop criteria shared by the SIR runners."""
+    parser.add_argument("--extinction-tol", type=float, default=DEFAULT_EXTINCTION_TOL,
+                        help="Stop once total infected falls below this after its peak.")
+    parser.add_argument("--steady-rate-tol", type=float, default=DEFAULT_STEADY_RATE_TOL,
+                        help="Stop once the total rate of change of S, I, R falls below this.")
+    parser.add_argument("--stop-hold-time", type=float, default=DEFAULT_STOP_HOLD_TIME,
+                        help="How long a stop criterion must hold before stopping.")
+    parser.add_argument("--no-early-stop", action="store_true",
+                        help="Always integrate to --t-end.")
 
 
-def plot_recovered_fraction_snapshots(mesh, snapshots, output_dir: str | Path):
+def stop_options(args: argparse.Namespace) -> dict:
+    if args.no_early_stop:
+        return {"extinction_tol": None, "steady_rate_tol": None}
+    return {
+        "extinction_tol": args.extinction_tol,
+        "steady_rate_tol": args.steady_rate_tol,
+        "stop_hold_time": args.stop_hold_time,
+    }
+
+
+def plot_recovered_fraction_snapshots(
+    mesh,
+    snapshots,
+    output_dir: str | Path,
+    output_prefix: str | None = None,
+    epicenters=(),
+):
+    """Save S, I, R fraction panels; ``epicenters`` are (x, y) outbreak origins
+    drawn as a dot on every panel."""
     output_dir = Path(output_dir)
+    epicenters = np.asarray(epicenters, dtype=float).reshape(-1, 2)
     output_dir.mkdir(parents=True, exist_ok=True)
     if not snapshots:
         raise ValueError("No snapshots were generated.")
+    if output_prefix is not None and (
+        Path(output_prefix).name != output_prefix or output_prefix in {".", ".."}
+    ):
+        raise ValueError("output_prefix must be a filename prefix, not a path.")
+    filename_prefix = f"{output_prefix}_" if output_prefix else ""
 
     triangulation = Triangulation(mesh.p[0], mesh.p[1], triangles=mesh.t.T)
     boundary_edges = mesh.facets[:, mesh.boundary_facets()]
@@ -369,15 +527,18 @@ def plot_recovered_fraction_snapshots(mesh, snapshots, output_dir: str | Path):
         color_max = 1.0
         color_levels = np.linspace(color_min, color_max, 31)
 
-        fig, axes = plt.subplots(2, 3, figsize=(15, 8), constrained_layout=True)
+        n_panels = len(snapshots)
+        rows, cols = snapshot_grid(n_panels)
+        # Bare maps, one shared colorbar, and the times listed once in the title.
+        fig, axes = plt.subplots(
+            rows, cols, figsize=(3.2 * cols, 2.7 * rows + 0.6),
+            constrained_layout=True, squeeze=False,
+        )
         axes = axes.ravel()
-        for ax in axes:
-            ax.set_axis_off()
 
-        display_snapshots = snapshots[:6]
-        for idx, (time, _, _, _) in enumerate(display_snapshots):
+        contour = None
+        for idx in range(n_panels):
             ax = axes[idx]
-            ax.set_axis_on()
             contour = ax.tricontourf(
                 triangulation,
                 field_values[idx],
@@ -395,25 +556,40 @@ def plot_recovered_fraction_snapshots(mesh, snapshots, output_dir: str | Path):
                     zorder=3,
                 )
             )
+            if len(epicenters):
+                ax.scatter(epicenters[:, 0], epicenters[:, 1], **EPICENTER_STYLE)
             ax.set_aspect("equal")
-            ax.set_title(f"t = {time:.3f}")
-            ax.set_xlabel("x")
-            ax.set_ylabel("y")
-            fig.colorbar(contour, ax=ax, label=f"{name} / (S + I + R)")
+            ax.set_axis_off()
 
-        for ax in axes[min(len(display_snapshots), 6):]:
+        for ax in axes[n_panels:]:
             ax.set_visible(False)
+        if contour is not None:
+            fig.colorbar(
+                contour, ax=axes[:n_panels].tolist(), label=f"{name} / (S + I + R)",
+                shrink=0.7, aspect=30, ticks=np.linspace(0.0, 1.0, 6),
+            )
+            times_text = ", ".join(f"{time:.2f}" for time, _, _, _ in snapshots)
+            fig.suptitle(
+                f"{label} at t = {times_text}\n(panels read left to right, top to bottom)",
+                fontsize=11,
+            )
 
         if name == "R":
-            combined_name = "reaction_diffusion_SIR_recovered_fraction_snapshots_adaptive.png"
+            combined_name = (
+                f"{filename_prefix}"
+                "reaction_diffusion_SIR_recovered_fraction_snapshots_adaptive.png"
+            )
         else:
-            combined_name = f"reaction_diffusion_SIR_{name}_fraction_snapshots_adaptive.png"
+            combined_name = (
+                f"{filename_prefix}"
+                f"reaction_diffusion_SIR_{name}_fraction_snapshots_adaptive.png"
+            )
         fraction_path = output_dir / combined_name
         fig.savefig(fraction_path, dpi=200)
         plt.close(fig)
 
         print(
-            f"Saved {label.lower()} six-panel plot to {fraction_path}; "
+            f"Saved {label.lower()} {n_panels}-panel plot to {fraction_path}; "
             f"fixed range=[0.0, 1.0]."
         )
 
@@ -439,14 +615,14 @@ def plot_snapshots(mesh, snapshots, output_dir: str | Path):
         if np.isclose(vmin, vmax):
             vmax = vmin + 1e-12
 
-        fig, axes = plt.subplots(2, 3, figsize=(15, 8), constrained_layout=True)
+        rows, cols = snapshot_grid(len(snapshots))
+        fig, axes = plt.subplots(
+            rows, cols, figsize=(5 * cols, 4 * rows), constrained_layout=True, squeeze=False
+        )
         axes = axes.ravel()
-        for ax in axes:
-            ax.set_axis_off()
 
-        for idx, (time, _, _, _) in enumerate(snapshots[:6]):
+        for idx, (time, _, _, _) in enumerate(snapshots):
             ax = axes[idx]
-            ax.set_axis_on()
             contour = ax.tricontourf(
                 triangulation,
                 field_values[idx],
@@ -461,7 +637,7 @@ def plot_snapshots(mesh, snapshots, output_dir: str | Path):
             ax.set_ylabel("y")
             fig.colorbar(contour, ax=ax, label=field_name)
 
-        for ax in axes[min(len(snapshots), 6):]:
+        for ax in axes[len(snapshots):]:
             ax.set_visible(False)
 
         if field_name == "I":
@@ -512,8 +688,13 @@ def main(
     d_high: float = DEFAULT_D_HIGH,
     d_epsilon: float = DEFAULT_D_EPSILON,
     transition_width: float = DEFAULT_TRANSITION_WIDTH,
+    core_width: float = DEFAULT_CORE_WIDTH,
+    output_prefix: str | None = None,
+    extinction_tol: float | None = DEFAULT_EXTINCTION_TOL,
+    steady_rate_tol: float | None = DEFAULT_STEADY_RATE_TOL,
+    stop_hold_time: float = DEFAULT_STOP_HOLD_TIME,
 ):
-    mesh, snapshots = run_simulation(
+    mesh, snapshots, region_history = run_simulation(
         mesh_filename=mesh_filename,
         T=T,
         dt=dt,
@@ -524,8 +705,22 @@ def main(
         d_high=d_high,
         d_epsilon=d_epsilon,
         transition_width=transition_width,
+        core_width=core_width,
+        extinction_tol=extinction_tol,
+        steady_rate_tol=steady_rate_tol,
+        stop_hold_time=stop_hold_time,
     )
-    plot_recovered_fraction_snapshots(mesh, snapshots, fraction_output_dir)
+    plot_recovered_fraction_snapshots(
+        mesh, snapshots, fraction_output_dir, output_prefix=output_prefix,
+        epicenters=DEFAULT_EPICENTERS,
+    )
+    prefix = f"{output_prefix}_" if output_prefix else ""
+    for metric in ("prevalence", "attack_rate"):
+        plot_region_bands(
+            mesh, region_history,
+            Path(fraction_output_dir) / f"{prefix}region_bands_{metric}.png",
+            metric=metric,
+        )
 
 
 if __name__ == "__main__":
@@ -541,16 +736,23 @@ if __name__ == "__main__":
     parser.add_argument(
         "--fraction-output-dir",
         default=DEFAULT_FRACTION_OUTPUT_DIR,
-        help="Folder for recovered-fraction snapshots.",
+        help="Folder for recovered-fraction and region-metric plots.",
+    )
+    parser.add_argument(
+        "--output-prefix",
+        help="Optional prefix for saved recovered-fraction plot filenames.",
     )
     parser.add_argument("--n-snapshots", type=int, default=6)
-    parser.add_argument("--t-end", type=float, default=DEFAULT_T)
+    parser.add_argument("--t-end", type=float, default=DEFAULT_T,
+                        help="Maximum end time; the run usually stops earlier.")
+    add_stop_arguments(parser)
     parser.add_argument("--dt", type=float, default=DEFAULT_DT, help="Initial and maximum time step.")
     parser.add_argument("--min-dt", type=float, default=DEFAULT_MIN_DT)
     parser.add_argument("--max-rejections", type=int, default=20)
     parser.add_argument("--d-high", type=float, default=DEFAULT_D_HIGH)
     parser.add_argument("--d-epsilon", type=float, default=DEFAULT_D_EPSILON)
-    parser.add_argument("--transition-width", type=float, default=DEFAULT_TRANSITION_WIDTH)
+    parser.add_argument("--transition-width", type=float, default=DEFAULT_TRANSITION_WIDTH    )
+    parser.add_argument("--core-width", type=float, default=DEFAULT_CORE_WIDTH)
     args = parser.parse_args()
 
     main(
@@ -564,6 +766,9 @@ if __name__ == "__main__":
         d_high=args.d_high,
         d_epsilon=args.d_epsilon,
         transition_width=args.transition_width,
+        core_width=args.core_width,
         recovered_fraction_only=True,
         fraction_output_dir=args.fraction_output_dir,
+        output_prefix=args.output_prefix,
+        **stop_options(args),
     )

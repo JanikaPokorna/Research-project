@@ -11,7 +11,7 @@ import meshio
 import numpy as np
 
 
-DEFAULT_MESH = "hexagon_irregular_complex_mesh.msh"
+DEFAULT_MESH = "hexagon_irregular_complex_very_refined.msh"
 DEFAULT_OUTPUT = "figures/mesh_boundary_facets.png"
 
 
@@ -49,7 +49,7 @@ def classify_facets(mesh_path: str | Path) -> tuple[np.ndarray, list[tuple[int, 
     return mesh.points[:, :2], exterior, district_interfaces
 
 
-def plot_mesh_boundaries(mesh_path: str | Path, output_path: str | Path) -> None:
+def draw_mesh_boundaries(axis, mesh_path: str | Path) -> tuple[int, int]:
     points, exterior, district_interfaces = classify_facets(mesh_path)
     mesh = meshio.read(mesh_path)
     triangle_blocks = [block.data for block in mesh.cells if block.type == "triangle"]
@@ -69,7 +69,6 @@ def plot_mesh_boundaries(mesh_path: str | Path, output_path: str | Path) -> None
         )
     ordinary_edges = sorted(all_triangle_edges - edges)
 
-    figure, axis = plt.subplots(figsize=(9, 8), constrained_layout=True)
     axis.add_collection(
         LineCollection(points[np.asarray(ordinary_edges)], colors="#c7d0d5", linewidths=0.55)
     )
@@ -83,8 +82,8 @@ def plot_mesh_boundaries(mesh_path: str | Path, output_path: str | Path) -> None
     axis.set_aspect("equal")
     axis.set_xlabel("x")
     axis.set_ylabel("y")
-    axis.set_title("Exterior facets and district interfaces")
-    axis.grid(True, color="#dce2e5", linewidth=0.5, alpha=0.7)
+    axis.set_title("Boundary facets and district interfaces")
+    axis.grid(False)
     axis.legend(
         handles=[
             Patch(facecolor="#00a6c7", label=f"Exterior facets ({len(exterior)})"),
@@ -94,21 +93,23 @@ def plot_mesh_boundaries(mesh_path: str | Path, output_path: str | Path) -> None
         loc="upper right",
         frameon=True,
     )
-    axis.text(
-        0.02,
-        0.02,
-        "Each exterior facet is one boundary mesh edge; several facets make up each polygon side.",
-        transform=axis.transAxes,
-        fontsize=9,
-        va="bottom",
-        bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.88, "pad": 4},
-    )
+    return len(exterior), len(district_interfaces)
+
+
+def plot_mesh_boundaries(mesh_path: str | Path, output_path: str | Path) -> None:
+    figure, axis = plt.subplots(figsize=(9, 8), constrained_layout=True)
+    exterior_count, interface_count = draw_mesh_boundaries(axis, mesh_path)
 
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(output, dpi=220, bbox_inches="tight")
+    eps_output = output.with_suffix(".eps")
+    figure.savefig(eps_output, format="eps", bbox_inches="tight")
     plt.close(figure)
-    print(f"Saved {output}: {len(exterior)} exterior facets, {len(district_interfaces)} district-interface facets.")
+    print(
+        f"Saved {output} and {eps_output}: {exterior_count} exterior facets, "
+        f"{interface_count} district-interface facets."
+    )
 
 
 def main() -> None:
