@@ -39,6 +39,7 @@ DEFAULT_MESH = "hexagon_irregular_complex_very_refined.msh"
 DEFAULT_OUTPUT_DIR = "figures/reaction_diffusion_SIR_snapshots_adaptive"
 DEFAULT_FRACTION_OUTPUT_DIR = "figures/reaction_diffusion_SIR_recovered_fraction"
 MAX_SNAPSHOTS = 20
+FIRST_SNAPSHOT_TIME = 0.0  # time of the first snapshot panel (0 = the initial condition)
 # Centres of the Gaussian bumps in the default initial_conditions below.
 DEFAULT_EPICENTERS = ((0.25, 0.5), (0.75, 0.5))
 EPICENTER_STYLE = dict(
@@ -111,15 +112,6 @@ def assemble_boundary_fluxes(mesh, boundary_groups, fluxes, basis):
     return boundary_load
 
 
-def sample_snapshot_times(T, n_snapshots):
-    if n_snapshots <= 1:
-        return [T]
-    if T == 0.0:
-        return [0.0]
-    first_time = min(0.01, T / 2.0)
-    return np.linspace(first_time, T, n_snapshots).tolist()
-
-
 class SnapshotBuffer:
     """States on a uniform grid t_k = k * spacing, with bounded memory.
 
@@ -154,6 +146,32 @@ class SnapshotBuffer:
         S, I, R = (field.astype(np.float64) for field in self.states[index])
         return float(index * self.spacing), S, I, R
 
+# Snapshot panels after t = 0 are spread evenly in epidemic progress, from 5 % to 99 %
+# of the total growth of the attack rate, instead of evenly in time.
+PROGRESS_LEVELS = (0.05, 0.99)
+
+
+def progress_snapshot_times(region_history, mu, t_start, t_end, n_snapshots):
+    """Times of the panels after the first, evenly spaced in epidemic progress.
+
+    Progress is the growth of the global attack rate A(t) = ∫(I+R) / ∫N since
+    t_start, as a fraction of its total growth over the run. Falls back to evenly
+    spaced times when A(t) is no progress measure (mu > 0: recovered people die)
+    or barely changes (no outbreak, e.g. beta = 0).
+    """
+    n_rest = n_snapshots - 1
+    times = np.asarray(region_history.times)
+    S_k, I_k, R_k = region_history.totals()
+    A = (I_k + R_k).sum(axis=1) / (S_k + I_k + R_k).sum(axis=1)
+    keep = times >= t_start
+    times, A = times[keep], A[keep]
+    growth = A[-1] - A[0]
+    if mu > 0.0 or growth < 1e-6:
+        return np.linspace(t_start, t_end, n_snapshots)[1:]
+    levels = A[0] + growth * np.linspace(*PROGRESS_LEVELS, n_rest)
+    # first recorded time at which A reaches each level
+    idx = np.searchsorted(np.maximum.accumulate(A), levels)
+    return times[np.minimum(idx, len(times) - 1)]
 
 def run_simulation(
     mesh_filename: str | None = None,
@@ -174,6 +192,7 @@ def run_simulation(
     extinction_tol: float | None = DEFAULT_EXTINCTION_TOL,
     steady_rate_tol: float | None = DEFAULT_STEADY_RATE_TOL,
     stop_hold_time: float = DEFAULT_STOP_HOLD_TIME,
+    frame_buffer: "SnapshotBuffer | None" = None,
 ):
     """Integrate up to T, or stop early once the epidemic is over.
 
@@ -255,11 +274,13 @@ def run_simulation(
 
     # The end time is unknown when stopping early: keep the early snapshot exactly
     # and an evenly thinned record of states, then pick snapshots once the run ends.
-    first_snapshot_time = sample_snapshot_times(T, max(n_snapshots, 2))[0]
+    first_snapshot_time = min(FIRST_SNAPSHOT_TIME, T)
     first_snapshot = (0.0, S.copy(), I.copy(), R.copy())
     snapshot_buffer = SnapshotBuffer(spacing=min(0.01, T) if T > 0.0 else 1.0,
-                                     capacity=8 * n_snapshots)
+                                    capacity=max(8 * n_snapshots, 100))
     snapshot_buffer.add(S, I, R)
+    if frame_buffer is not None:
+        frame_buffer.add(S, I, R)
 
     infected_peak = float(ones @ (M @ I))
     stop_condition_since = None
@@ -270,7 +291,7 @@ def run_simulation(
     step_number = 0
     solver_cache = {}
     while current_time < T:
-        landing_times = [T, snapshot_buffer.next_time]
+        landing_times = [T]
         if current_time < first_snapshot_time:
             landing_times.append(first_snapshot_time)
         next_target = min(landing_times)
@@ -287,7 +308,7 @@ def run_simulation(
             failure_reason = "unknown failure"
             solve_system = solver_cache.get(trial_dt)
             if solve_system is None:
-                if len(solver_cache) >= 8:
+                if len(solver_cache) >= 6:
                     solver_cache.clear()  # bound memory: each entry stores a full LU factorisation
                 solve_system = factorized(((M / trial_dt) + Kdiffusion).tocsc())
                 solver_cache[trial_dt] = solve_system
@@ -397,10 +418,12 @@ def run_simulation(
                 f"dt={trial_dt:.3e} ({failure_reason})."
             )
 
-        if first_snapshot[0] == 0.0 and current_time >= first_snapshot_time:
+        if first_snapshot[0] < first_snapshot_time <= current_time:
             first_snapshot = (float(current_time), S.copy(), I.copy(), R.copy())
         if current_time >= snapshot_buffer.next_time:
             snapshot_buffer.add(S, I, R)
+        if frame_buffer is not None and current_time >= frame_buffer.next_time:
+            frame_buffer.add(S, I, R)
 
         if step_number % 1000 == 0:
             print(f"Accepted step {step_number}, t={current_time:.6f}, dt-next={dt_current:.3e}")
@@ -431,10 +454,11 @@ def run_simulation(
     if n_snapshots == 1 or current_time == 0.0:
         snapshots = [final_state]
     else:
-        middle_times = np.linspace(first_snapshot[0], current_time, n_snapshots)[1:-1]
+        panel_times = progress_snapshot_times(
+            region_history, mu, first_snapshot[0], current_time, n_snapshots
+        )
         snapshots = [first_snapshot]
-        snapshots += [snapshot_buffer.nearest(time) for time in middle_times]
-        snapshots.append(final_state)
+        snapshots += [snapshot_buffer.nearest(time) for time in panel_times]
 
     final_total = float(ones @ (M @ (S + I + R)))
     print(f"Final total population: {final_total:.12f}")
@@ -524,7 +548,12 @@ def plot_recovered_fraction_snapshots(
             )
 
         color_min = 0.0
-        color_max = 1.0
+        if name == "I":
+            # The infected fraction rarely gets near 1: scale to the largest value
+            # shown, rounded up to 0.05, so all panels share one readable scale.
+            color_max = max(np.ceil(fraction_max * 20.0) / 20.0, 0.05)
+        else:
+            color_max = 1.0
         color_levels = np.linspace(color_min, color_max, 31)
 
         n_panels = len(snapshots)

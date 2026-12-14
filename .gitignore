@@ -34,3 +34,5 @@ Thumbs.db
 # Temporary/log files
 *.log
 *.tmp
+# Overnight run logs
+logs/

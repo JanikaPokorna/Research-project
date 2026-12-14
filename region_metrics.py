@@ -229,3 +229,59 @@ def plot_region_bands(
     fig.savefig(output_path, dpi=200)
     plt.close(fig)
     print(f"Saved region band plot ({metric}) to {output_path}")
+
+# Categorical colours in fixed order: region i of the comparison always gets slot i.
+COMPARISON_COLORS = ("#257de0", "#f47230", "#00b894", "#f2a600",
+                     "#ee7fac", "#008a17", "#6a4ce2", "#ec4647")
+
+
+def plot_region_comparison(history: RegionHistory, regions, output_path,
+                           metric: str = "attack_rate", title: str | None = None):
+    """Line plot of one metric over time for a few chosen regions.
+
+    regions: region numbers as shown on the region key (1-based), e.g. (1, 9).
+    metric:  any name accepted by RegionHistory.metric ("attack_rate", "prevalence", ...).
+    """
+    from pathlib import Path
+
+    import matplotlib.pyplot as plt
+
+    regions = list(regions)
+    if not regions or len(regions) > len(COMPARISON_COLORS):
+        raise ValueError(f"Choose between 1 and {len(COMPARISON_COLORS)} regions.")
+    for k in regions:
+        if not 1 <= k <= history.n_regions:
+            raise ValueError(f"Region {k} does not exist (regions are 1..{history.n_regions}).")
+
+    times = np.asarray(history.times)
+    values = history.metric(metric)                       # (n_times, n_regions)
+    percent = metric in ("prevalence", "attack_rate", "share")
+    scale = 100.0 if percent else 1.0
+    y_label = {
+        "attack_rate": "Ever infected (% of region's population)",
+        "prevalence": "Currently infected (% of region's population)",
+        "density": "Infected per unit area",
+        "share": "Share of all infections (%)",
+    }[metric]
+
+    fig, ax = plt.subplots(figsize=(7, 4.2), constrained_layout=True)
+    for color, k in zip(COMPARISON_COLORS, regions):
+        y = scale * values[:, k - 1]
+        ax.plot(times, y, color=color, linewidth=2, label=f"Region {k}")
+
+    ax.set_xlabel("Time")
+    ax.set_ylabel(y_label)
+    ax.set_xlim(times[0], times[-1])
+    ax.set_ylim(bottom=0)
+    ax.grid(True, axis="y", color="#e5e5e5", linewidth=0.8)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    ax.legend(frameon=False, loc="upper left")
+    ax.set_title(title or f"Regions {', '.join(map(str, regions))}: {y_label.split(' (')[0].lower()}",
+                 fontsize=11)
+
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output_path, dpi=200)
+    plt.close(fig)
+    print(f"Saved region comparison ({metric}, regions {regions}) to {output_path}")

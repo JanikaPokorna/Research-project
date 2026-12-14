@@ -8,26 +8,26 @@ if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
 from diffusion_coefficients import (
+    DEFAULT_D_EPSILON,
     DEFAULT_TRANSITION_WIDTH,
     diffusion_coefficient,
-    distance_to_interfaces,
 )
 from mesh_utils import load_gmsh_tri_with_boundary_groups
 from region_capitals import capital_location, check_capitals
 from run_reaction_diffusion_SIR_snapshots_adaptive import DEFAULT_MESH, run_simulation
+D_EPSILON = DEFAULT_D_EPSILON
 
 
 TRANSITION_WIDTH = DEFAULT_TRANSITION_WIDTH
 D0 = 1e-3
 D_HIGH = 1e-3
-D_EPSILON = 1e-5
 
 HYBRID_INTERFACE_GROUPS = ("RadialInterfaces", "PentagonInterface")
 HYBRID_EXCLUDED_PENTAGON_LINES = (0, 1)
 
 TEST_CASES = {
     "REF": {
-        "initial": {"background": 0.0, "bumps": [((0.5, 0.5), 0.10, 0.05)]},
+        "initial": {"background": 0.0, "bumps": [((0.5, 0.5), 0.20, 0.01)]},
         "beta": 3.0, "gamma": 0.5, "mu": 0.0,
         "diffusion": {"kind": "uniform", "D": D0},
         "purpose": "Reference: one Gaussian, uniform diffusion",
@@ -36,8 +36,8 @@ TEST_CASES = {
         "initial": {
             "background": 0.0,
             "bumps": [
-                ((0.3, 0.5), 0.10, 0.05),
-                ((0.7, 0.5), 0.06, 0.05),
+                ((0.3, 0.5), 0.20, 0.01),
+                ((0.7, 0.5), 0.20, 0.01),
             ],
         },
         "beta": 3.0, "gamma": 0.5, "mu": 0.0,
@@ -47,45 +47,45 @@ TEST_CASES = {
     "IC-BG": {
         "initial": {
             "background": 0.005,
-            "bumps": [((0.5, 0.5), 0.10, 0.05)],
+            "bumps": [((0.5, 0.5), 0.20, 0.01)],
         },
         "beta": 3.0, "gamma": 0.5, "mu": 0.0,
         "diffusion": {"kind": "uniform", "D": D0},
         "purpose": "Background infection plus a Gaussian outbreak",
     },
     "BETA-0": {
-        "initial": {"background": 0.0, "bumps": [((0.5, 0.5), 0.10, 0.05)]},
+        "initial": {"background": 0.0, "bumps": [((0.5, 0.5), 0.20, 0.01)]},
         "beta": 0.0, "gamma": 0.5, "mu": 0.0,
         "diffusion": {"kind": "uniform", "D": D0},
         "purpose": "No transmission",
     },
     "BETA-05": {
-        "initial": {"background": 0.0, "bumps": [((0.5, 0.5), 0.10, 0.05)]},
+        "initial": {"background": 0.0, "bumps": [((0.5, 0.5), 0.20, 0.01)]},
         "beta": 0.5, "gamma": 0.5, "mu": 0.0,
         "diffusion": {"kind": "uniform", "D": D0},
         "purpose": "Transmission near the homogeneous threshold",
     },
     "GAMMA-2": {
-        "initial": {"background": 0.0, "bumps": [((0.5, 0.5), 0.10, 0.05)]},
+        "initial": {"background": 0.0, "bumps": [((0.5, 0.5), 0.20, 0.01)]},
         "beta": 3.0, "gamma": 2.0, "mu": 0.0,
         "diffusion": {"kind": "uniform", "D": D0},
         "purpose": "Faster recovery",
     },
     "MU-02": {
-        "initial": {"background": 0.0, "bumps": [((0.5, 0.5), 0.10, 0.05)]},
+        "initial": {"background": 0.0, "bumps": [((0.5, 0.5), 0.20, 0.01)]},
         "beta": 3.0, "gamma": 0.5, "mu": 0.2,
         "diffusion": {"kind": "uniform", "D": D0},
         "purpose": "Nonzero demographic turnover",
     },
     "D-LOW": {
-        "initial": {"background": 0.0, "bumps": [((0.5, 0.5), 0.10, 0.05)]},
+        "initial": {"background": 0.0, "bumps": [((0.5, 0.5), 0.20, 0.01)]},
         "beta": 3.0, "gamma": 0.5, "mu": 0.0,
         "diffusion": {"kind": "uniform", "D": 1e-4},
         "purpose": "Lower uniform diffusion",
     },
     "D-ALL": {
-        "initial": {"background": 0.0, "bumps": [((0.5, 0.5), 0.10, 0.01)]},
-        "beta": 3.0, "gamma": 0.5, "mu": 0.0,
+        "initial": {"background": 0.0, "bumps": [((0.5, 0.5), 0.20, 0.01)]},
+        "beta": 3.0, "compare_regions": (1, 9), "gamma": 0.5, "mu": 0.0,
         "diffusion": {
             "kind": "distance",
             "interface_groups": "ALL_INTERNAL",
@@ -100,7 +100,7 @@ TEST_CASES = {
             "background": 0.0,
             "bumps": [],
             # (region number, amplitude, sigma): Gaussian outbreak at that region's capital
-            "cities": [(2, 0.10, 0.02), (5, 0.10, 0.02), (11, 0.10, 0.02)],
+            "cities": [(2, 0.20, 0.01), (5, 0.20, 0.01), (11, 0.20, 0.01)],
         },
         "beta": 3.0, "gamma": 0.5, "mu": 0.0,
         "diffusion": {
@@ -116,15 +116,15 @@ TEST_CASES = {
         ),
     },
     "D-HYB": {
-        "initial": {"background": 0.0, "bumps": [((0.5, 0.5), 0.10, 0.05)]},
+        "initial": {"background": 0.0, "bumps": [((0.5, 0.5), 0.2, 0.01)]},
         "beta": 3.0, "gamma": 0.5, "mu": 0.0,
         "diffusion": {
-            "kind": "hybrid",
+            "kind": "distance",
             "interface_groups": HYBRID_INTERFACE_GROUPS,
             "exclude_interface_line_indices": {
                 "PentagonInterface": HYBRID_EXCLUDED_PENTAGON_LINES,
             },
-            "D_elsewhere": D0,
+            "D_high": D_HIGH,
             "D_epsilon": D_EPSILON,
             "transition_width": TRANSITION_WIDTH,
         },
@@ -132,6 +132,41 @@ TEST_CASES = {
             "Reduced diffusion near all internal interfaces except pentagon "
             "sides 0 and 1, which are adjacent complete geometric lines."
         ),
+    },
+    "D-ALL-C4": {
+        "initial": {
+            "background": 0.0,
+            "bumps": [],
+            "cities": [(4, 0.20, 0.01)],
+        },
+        "beta": 3.0, "gamma": 0.5, "mu": 0.0,
+        "diffusion": {
+            "kind": "distance",
+            "interface_groups": "ALL_INTERNAL",
+            "D_high": D_HIGH,
+            "D_epsilon": D_EPSILON,
+            "transition_width": TRANSITION_WIDTH,
+        },
+        "purpose": "As D-ALL, but the outbreak starts at the capital of region 4",
+    },
+    "D-HYB-C4": {
+        "initial": {
+            "background": 0.0,
+            "bumps": [],
+            "cities": [(4, 0.20, 0.05)],
+        },
+        "beta": 3.0, "gamma": 0.5, "mu": 0.0,
+        "diffusion": {
+            "kind": "distance",
+            "interface_groups": HYBRID_INTERFACE_GROUPS,
+            "exclude_interface_line_indices": {
+                "PentagonInterface": HYBRID_EXCLUDED_PENTAGON_LINES,
+            },
+            "D_high": D_HIGH,
+            "D_epsilon": D_EPSILON,
+            "transition_width": TRANSITION_WIDTH,
+        },
+        "purpose": "As D-HYB, but the outbreak starts at the capital of region 4",
     },
 }
 
@@ -267,32 +302,22 @@ def make_diffusion_function(diffusion_spec, mesh, boundary_groups):
             "exclude_interface_line_indices"
         ),
     )
+    if diffusion_spec["kind"] != "distance":
+        raise ValueError(f"Unsupported diffusion kind: {diffusion_spec['kind']!r}")
+
+    high = diffusion_spec["D_high"]
     epsilon = diffusion_spec["D_epsilon"]
     width = diffusion_spec["transition_width"]
 
-    if diffusion_spec["kind"] == "distance":
-        high = diffusion_spec["D_high"]
+    def distance_diffusion(x, y, _segments, **_kwargs):
+        return diffusion_coefficient(
+            x, y, segments,
+            D_high=high,
+            D_epsilon=epsilon,
+            transition_width=width,
+        )
 
-        def distance_diffusion(x, y, _segments, **_kwargs):
-            return diffusion_coefficient(
-                x, y, segments,
-                D_high=high,
-                D_epsilon=epsilon,
-                transition_width=width,
-            )
-
-        return distance_diffusion
-    if diffusion_spec["kind"] == "hybrid":
-        elsewhere = diffusion_spec["D_elsewhere"]
-
-        def hybrid_diffusion(x, y, _segments, **_kwargs):
-            distance = distance_to_interfaces(x, y, segments)
-            scaled_distance = np.clip(distance / width, 0.0, 1.0)
-            ramp = scaled_distance**2 * (3.0 - 2.0 * scaled_distance)
-            return epsilon + (elsewhere - epsilon) * ramp
-
-        return hybrid_diffusion
-    raise ValueError(f"Unsupported diffusion kind: {diffusion_spec['kind']!r}")
+    return distance_diffusion
 
 
 def run_test_case(case_name, mesh_filename=None, **simulation_options):

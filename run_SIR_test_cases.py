@@ -8,7 +8,7 @@ if str(PROJECT_DIR) not in sys.path:
 
 from SIR_test_cases import TEST_CASES, run_test_case
 from region_capitals import REGION_CAPITALS, capital_location
-from region_metrics import plot_region_bands, plot_region_key
+from region_metrics import plot_region_bands, plot_region_comparison, plot_region_key
 from run_reaction_diffusion_SIR_snapshots_adaptive import (
     DEFAULT_DT,
     DEFAULT_MIN_DT,
@@ -17,7 +17,10 @@ from run_reaction_diffusion_SIR_snapshots_adaptive import (
     add_stop_arguments,
     plot_recovered_fraction_snapshots,
     stop_options,
+    SnapshotBuffer,
+    progress_snapshot_times,
 )
+from sir_video import save_fraction_video
 
 DEFAULT_CASE_OUTPUT_DIR = PROJECT_DIR / "figures" / "SIR_test_case_results"
 
@@ -60,12 +63,15 @@ def main():
         metavar=f"1..{MAX_SNAPSHOTS}",
     )
     parser.add_argument("--max-rejections", type=int, default=20)
+    parser.add_argument("--video", action="store_true",
+                    help="Also save a video of the infected fraction.")
     args = parser.parse_args()
 
     case_names = args.cases or list(TEST_CASES)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     for case_name in case_names:
         print(f"Running SIR test case {case_name}...")
+        frame_buffer = SnapshotBuffer(spacing=0.02, capacity=240) if args.video else None
         mesh, snapshots, region_history = run_test_case(
             case_name,
             mesh_filename=args.mesh,
@@ -74,12 +80,37 @@ def main():
             min_dt=args.min_dt,
             n_snapshots=args.n_snapshots,
             max_rejections=args.max_rejections,
+            frame_buffer=frame_buffer,
             **stop_options(args),
         )
+        if frame_buffer is not None:
+            # End the video when 99 % of the final attack rate is reached (skips the tail);
+            # the last of the progress-based snapshot times is exactly that moment.
+            t_video_end = progress_snapshot_times(
+                region_history, TEST_CASES[case_name]["mu"], 0.0, region_history.times[-1], 6
+            )[-1]
+            frames = [
+                (k * frame_buffer.spacing, *(field.astype(float) for field in state))
+                for k, state in sorted(frame_buffer.states.items())
+                if k * frame_buffer.spacing <= t_video_end
+            ]
+            save_fraction_video(
+                mesh, frames, args.output_dir / f"{case_name}_infected_video.mp4",
+                title=f"{case_name}: infected fraction",
+                epicenters=epicenters(case_name),
+            )
         plot_recovered_fraction_snapshots(
             mesh, snapshots, args.output_dir, output_prefix=case_name,
             epicenters=epicenters(case_name),
         )
+        compare = TEST_CASES[case_name].get("compare_regions")
+        if compare:
+            plot_region_comparison(
+                region_history,
+                compare,
+                args.output_dir / f"{case_name}_regions_{'_'.join(map(str, compare))}_attack_rate.png",
+                metric="attack_rate",
+            )
         outbreak_regions = [
             region for region, _, _ in TEST_CASES[case_name]["initial"].get("cities", [])
         ]
