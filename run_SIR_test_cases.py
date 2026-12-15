@@ -90,9 +90,9 @@ def main():
                 region_history, TEST_CASES[case_name]["mu"], 0.0, region_history.times[-1], 6
             )[-1]
             frames = [
-                (k * frame_buffer.spacing, *(field.astype(float) for field in state))
+                (frame_buffer.times[k], *(field.astype(float) for field in state))
                 for k, state in sorted(frame_buffer.states.items())
-                if k * frame_buffer.spacing <= t_video_end
+                if frame_buffer.times[k] <= t_video_end
             ]
             save_fraction_video(
                 mesh, frames, args.output_dir / f"{case_name}_infected_video.mp4",

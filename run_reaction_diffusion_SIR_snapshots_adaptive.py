@@ -7,6 +7,9 @@ import matplotlib
 matplotlib.use("Agg")
 from matplotlib.collections import LineCollection
 import matplotlib.pyplot as plt
+from matplotlib.ticker import MaxNLocator
+from matplotlib.cm import ScalarMappable
+from matplotlib.colors import Normalize
 from matplotlib.tri import Triangulation
 import numpy as np
 from scipy.sparse import diags
@@ -42,6 +45,10 @@ MAX_SNAPSHOTS = 20
 FIRST_SNAPSHOT_TIME = 0.0  # time of the first snapshot panel (0 = the initial condition)
 # Centres of the Gaussian bumps in the default initial_conditions below.
 DEFAULT_EPICENTERS = ((0.25, 0.5), (0.75, 0.5))
+# Snapshot figures are placed one per A4 page at the text width (21 cm minus
+# 2.5 cm margins); fonts are scaled so they print at these sizes in points.
+A4_TEXT_WIDTH_IN = 16.0 / 2.54
+PRINT_FONT_PT = {"title": 12.0, "label": 11.0, "ticks": 10.0}
 EPICENTER_STYLE = dict(
     s=28, c="#8e24aa", edgecolors="white", linewidths=0.8, zorder=4,
 )
@@ -118,33 +125,41 @@ class SnapshotBuffer:
     The end time is not known in advance when the run can stop early, so the
     snapshots cannot be scheduled up front. When the buffer is full, every other
     state is dropped and the spacing doubles, so it always covers [0, t]
-    roughly evenly. States are stored as float32 to save memory.
+    roughly evenly. Each state keeps the actual time it was taken (the solver
+    does not land exactly on the grid). States are stored as float32 to save memory.
     """
 
     def __init__(self, spacing: float, capacity: int):
         self.spacing = spacing
         self.capacity = max(capacity, 4)
         self.states: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        self.times: dict[int, float] = {}
         self.next_index = 0
 
     @property
     def next_time(self) -> float:
         return self.next_index * self.spacing
 
-    def add(self, S, I, R) -> None:
-        self.states[self.next_index] = tuple(
-            field.astype(np.float32) for field in (S, I, R)
-        )
-        self.next_index += 1
+    def add(self, S, I, R, time: float) -> None:
+        # Slot of this time; a long step may skip slots, which then stay empty.
+        index = max(self.next_index, int(np.floor(time / self.spacing + 1e-9)))
+        self.states[index] = tuple(field.astype(np.float32) for field in (S, I, R))
+        self.times[index] = float(time)
+        self.next_index = index + 1
         if len(self.states) > self.capacity:
-            self.states = {k // 2: state for k, state in self.states.items() if k % 2 == 0}
+            # Merge slot pairs (2j, 2j+1) into slot j, keeping the earlier state.
+            states, times = {}, {}
+            for k in sorted(self.states):
+                if k // 2 not in states:
+                    states[k // 2], times[k // 2] = self.states[k], self.times[k]
+            self.states, self.times = states, times
             self.spacing *= 2.0
             self.next_index = (self.next_index + 1) // 2
 
     def nearest(self, time: float):
-        index = min(self.states, key=lambda k: abs(k * self.spacing - time))
+        index = min(self.states, key=lambda k: abs(self.times[k] - time))
         S, I, R = (field.astype(np.float64) for field in self.states[index])
-        return float(index * self.spacing), S, I, R
+        return self.times[index], S, I, R
 
 # Snapshot panels after t = 0 are spread evenly in epidemic progress, from 5 % to 99 %
 # of the total growth of the attack rate, instead of evenly in time.
@@ -278,9 +293,9 @@ def run_simulation(
     first_snapshot = (0.0, S.copy(), I.copy(), R.copy())
     snapshot_buffer = SnapshotBuffer(spacing=min(0.01, T) if T > 0.0 else 1.0,
                                     capacity=max(8 * n_snapshots, 100))
-    snapshot_buffer.add(S, I, R)
+    snapshot_buffer.add(S, I, R, 0.0)
     if frame_buffer is not None:
-        frame_buffer.add(S, I, R)
+        frame_buffer.add(S, I, R, 0.0)
 
     infected_peak = float(ones @ (M @ I))
     stop_condition_since = None
@@ -421,9 +436,9 @@ def run_simulation(
         if first_snapshot[0] < first_snapshot_time <= current_time:
             first_snapshot = (float(current_time), S.copy(), I.copy(), R.copy())
         if current_time >= snapshot_buffer.next_time:
-            snapshot_buffer.add(S, I, R)
+            snapshot_buffer.add(S, I, R, current_time)
         if frame_buffer is not None and current_time >= frame_buffer.next_time:
-            frame_buffer.add(S, I, R)
+            frame_buffer.add(S, I, R, current_time)
 
         if step_number % 1000 == 0:
             print(f"Accepted step {step_number}, t={current_time:.6f}, dt-next={dt_current:.3e}")
@@ -555,12 +570,20 @@ def plot_recovered_fraction_snapshots(
         else:
             color_max = 1.0
         color_levels = np.linspace(color_min, color_max, 31)
+        # tricontourf leaves values exactly on the top level unfilled (e.g. S = 1 where
+        # no one is infected yet); nudging the top level up keeps them in the last band.
+        color_levels[-1] += 1e-9 * color_max
 
         n_panels = len(snapshots)
         rows, cols = snapshot_grid(n_panels)
+        fig_width = 3.2 * cols
+        # The figure is shrunk by A4_TEXT_WIDTH_IN / fig_width on the page; enlarge
+        # the fonts by the inverse so they print at PRINT_FONT_PT.
+        font_scale = max(fig_width / A4_TEXT_WIDTH_IN, 1.0)
+        font = {key: size * font_scale for key, size in PRINT_FONT_PT.items()}
         # Bare maps, one shared colorbar, and the times listed once in the title.
         fig, axes = plt.subplots(
-            rows, cols, figsize=(3.2 * cols, 2.7 * rows + 0.6),
+            rows, cols, figsize=(fig_width, 2.7 * rows + 0.6),
             constrained_layout=True, squeeze=False,
         )
         axes = axes.ravel()
@@ -570,12 +593,12 @@ def plot_recovered_fraction_snapshots(
             ax = axes[idx]
             contour = ax.tricontourf(
                 triangulation,
-                field_values[idx],
+                # Clip round-off above the top level, which would otherwise be left unfilled.
+                np.clip(field_values[idx], color_min, color_max),
                 levels=color_levels,
                 vmin=color_min,
                 vmax=color_max,
                 cmap=cmap,
-                extend="max",
             )
             ax.add_collection(
                 LineCollection(
@@ -593,14 +616,23 @@ def plot_recovered_fraction_snapshots(
         for ax in axes[n_panels:]:
             ax.set_visible(False)
         if contour is not None:
-            fig.colorbar(
-                contour, ax=axes[:n_panels].tolist(), label=f"{name} / (S + I + R)",
-                shrink=0.7, aspect=30, ticks=np.linspace(0.0, 1.0, 6),
+            # Round tick values (0, 0.2, ... or 0, 0.05, ...), not the contour levels.
+            ticks = [tick for tick in MaxNLocator(nbins=5).tick_values(color_min, color_max)
+                     if color_min - 1e-12 <= tick <= color_max + 1e-12]
+            mappable = ScalarMappable(norm=Normalize(vmin=color_min, vmax=color_max), cmap=cmap)
+            colorbar = fig.colorbar(
+                mappable, ax=axes[:n_panels].tolist(), shrink=0.7, aspect=30,
             )
-            times_text = ", ".join(f"{time:.2f}" for time, _, _, _ in snapshots)
+            colorbar.set_ticks(ticks)
+            colorbar.set_label(f"{name} / (S + I + R)", fontsize=font["label"],
+                               labelpad=6.0 * font_scale)
+            colorbar.ax.tick_params(labelsize=font["ticks"])
+            # At most six times per line so the title fits above the panels.
+            times = [f"{time:.2f}" for time, _, _, _ in snapshots]
+            times_text = ",\n".join(", ".join(times[i:i + 6]) for i in range(0, len(times), 6))
             fig.suptitle(
                 f"{label} at t = {times_text}\n(panels read left to right, top to bottom)",
-                fontsize=11,
+                fontsize=font["title"],
             )
 
         if name == "R":
@@ -619,7 +651,7 @@ def plot_recovered_fraction_snapshots(
 
         print(
             f"Saved {label.lower()} {n_panels}-panel plot to {fraction_path}; "
-            f"fixed range=[0.0, 1.0]."
+            f"colour bar 0..{color_max:g}, ticks {[round(float(t), 3) for t in ticks]}."
         )
 
 
