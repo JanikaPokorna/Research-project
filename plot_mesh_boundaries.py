@@ -10,6 +10,8 @@ from matplotlib.patches import Patch
 import meshio
 import numpy as np
 
+from plot_style import A4_TEXT_WIDTH_IN, apply_print_fonts
+
 
 DEFAULT_MESH = "hexagon_irregular_complex_very_refined.msh"
 DEFAULT_OUTPUT = "figures/mesh_boundary_facets.png"
@@ -97,11 +99,12 @@ def draw_mesh_boundaries(axis, mesh_path: str | Path) -> tuple[int, int]:
 
 
 def plot_mesh_boundaries(mesh_path: str | Path, output_path: str | Path) -> None:
-    figure, axis = plt.subplots(figsize=(9, 8), constrained_layout=True)
+    figure, axis = plt.subplots(figsize=(A4_TEXT_WIDTH_IN, 5.6), constrained_layout=True)
     exterior_count, interface_count = draw_mesh_boundaries(axis, mesh_path)
 
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
+    apply_print_fonts(figure)
     figure.savefig(output, dpi=220, bbox_inches="tight")
     eps_output = output.with_suffix(".eps")
     figure.savefig(eps_output, format="eps", bbox_inches="tight")

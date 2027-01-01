@@ -99,9 +99,11 @@ def main():
                 title=f"{case_name}: infected fraction",
                 epicenters=epicenters(case_name),
             )
+        plot_options = TEST_CASES[case_name].get("plot", {})
         plot_recovered_fraction_snapshots(
             mesh, snapshots, args.output_dir, output_prefix=case_name,
-            epicenters=epicenters(case_name),
+            epicenters=epicenters(case_name) if plot_options.get("show_epicenters", True) else (),
+            color_scale=plot_options.get("color_scale", "linear"),
         )
         compare = TEST_CASES[case_name].get("compare_regions")
         if compare:

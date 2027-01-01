@@ -57,6 +57,10 @@ TEST_CASES = {
         "initial": {"background": 0.0, "bumps": [((0.5, 0.5), 0.20, 0.01)]},
         "beta": 0.0, "gamma": 0.5, "mu": 0.0,
         "diffusion": {"kind": "uniform", "D": D0},
+        # Nothing grows: the bump only decays and spreads (~100x lower by the second
+        # panel), so a linear scale shows nothing. A log scale keeps it visible, and the
+        # epicentre dot would cover the whole sigma = 0.01 bump.
+        "plot": {"color_scale": "log", "show_epicenters": False},
         "purpose": "No transmission",
     },
     "BETA-05": {

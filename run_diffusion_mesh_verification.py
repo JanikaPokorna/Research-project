@@ -14,6 +14,7 @@ from skfem.element import ElementTriP1
 from skfem.models.poisson import mass
 
 from run_diffusion_transient import DEFAULT_T, initial_condition, run_simulation
+from plot_style import A4_TEXT_WIDTH_IN, apply_print_fonts
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -89,7 +90,7 @@ def save_verification_table(results, output_dir, T, base_dt):
         "Observed order",
     ]
 
-    fig, ax = plt.subplots(figsize=(11, 2.2 + 0.45 * len(rows)))
+    fig, ax = plt.subplots(figsize=(A4_TEXT_WIDTH_IN, 1.8 + 0.4 * len(rows)))
     fig.patch.set_facecolor("white")
     ax.set_axis_off()
 
@@ -105,7 +106,7 @@ def save_verification_table(results, output_dir, T, base_dt):
         colLabels=headers,
         cellLoc="center",
         colLoc="center",
-        colWidths=[0.12, 0.12, 0.13, 0.12, 0.31, 0.20],
+        colWidths=[0.14, 0.13, 0.12, 0.12, 0.29, 0.20],
         loc="center",
     )
     table.auto_set_font_size(False)
@@ -124,14 +125,15 @@ def save_verification_table(results, output_dir, T, base_dt):
 
     fig.text(
         0.5, 0.04,
-        "Error evaluated by element quadrature; "
+        "Error evaluated by element quadrature;\n"
         "order computed between successive mesh levels.",
         ha="center",
         fontsize=9,
         color="#52606D",
     )
 
-    fig.tight_layout(rect=(0, 0.09, 1, 1))
+    apply_print_fonts(fig)
+    fig.tight_layout(rect=(0, 0.12, 1, 1))
 
     for extension in ("png", "pdf"):
         fig.savefig(
@@ -201,7 +203,10 @@ def run_verification(T: float, dt: float, output_dir: str | Path):
         writer.writeheader()
         writer.writerows({key: result[key] for key in csv_columns} for result in results)
 
-    fig, (profile_axis, error_axis) = plt.subplots(1, 2, figsize=(13, 5), constrained_layout=True)
+    # Stacked, so each panel keeps the full text width when printed.
+    fig, (profile_axis, error_axis) = plt.subplots(
+        2, 1, figsize=(A4_TEXT_WIDTH_IN, 8.0), constrained_layout=True
+    )
     x_line = np.linspace(0.0, 1.0, 301)
     exact_profile = exact_solution(x_line, T)
     profile_axis.plot(
@@ -237,30 +242,13 @@ def run_verification(T: float, dt: float, output_dir: str | Path):
     error_max = max(float(zoom_errors.max()), 0.0)
     error_padding = max((error_max - error_min) * 0.12, np.finfo(float).eps)
 
+    # The shaded band marks the x-range shown in the separate zoom figure.
     profile_axis.axvspan(zoom_left, zoom_right, color="#8da8b8", alpha=0.12, zorder=0)
     profile_axis.set_title(f"Solution along y = 0.5 at t = {T:g}")
     profile_axis.set_xlabel("x")
     profile_axis.set_ylabel("u(x, 0.5, t)")
     profile_axis.grid(False)
-    profile_axis.legend(loc="upper right", fontsize=7)
-    profile_inset = profile_axis.inset_axes([0.08, 0.08, 0.48, 0.40])
-    profile_inset.set_facecolor("white")
-    for error, color, result in zip(profile_errors, profile_colors, results):
-        profile_inset.plot(
-            x_line,
-            error,
-            color=color,
-            linewidth=1.1,
-            label=f"{result['vertices']} vertices",
-        )
-    profile_inset.axhline(0.0, color="black", linewidth=0.7, linestyle="--")
-    profile_inset.set_xlim(zoom_left, zoom_right)
-    profile_inset.set_ylim(error_min - error_padding, error_max + error_padding)
-    profile_inset.set_title("Zoom: FEM − analytical", fontsize=8)
-    profile_inset.set_xlabel("x", fontsize=7)
-    profile_inset.set_ylabel("solution error", fontsize=7)
-    profile_inset.tick_params(labelsize=7)
-    profile_inset.grid(False)
+    profile_axis.legend(loc="upper right")
 
     mesh_sizes = np.array([result["h_max"] for result in results])
     errors = np.array([result["l2_error"] for result in results])
@@ -282,13 +270,41 @@ def run_verification(T: float, dt: float, output_dir: str | Path):
     error_axis.legend()
 
     fig.suptitle(
-        f"Transient diffusion verification (implicit Euler, dt scales with h²; "
-        f"dt16={dt:g}, T={T:g})"
+        f"Transient diffusion verification (implicit Euler)\n"
+        f"dt scales with h², dt16={dt:g}, T={T:g}"
     )
     convergence_path = output_dir / "diffusion_convergence.png"
+    apply_print_fonts(fig)
     fig.savefig(convergence_path, dpi=200)
     fig.savefig(convergence_path.with_suffix(".eps"), format="eps")
     plt.close(fig)
+
+    # Zoom on the FEM - analytical error along y = 0.5, in its own figure
+    # (it is the shaded band in the profile panel of diffusion_convergence).
+    zoom_fig, zoom_axis = plt.subplots(
+        figsize=(A4_TEXT_WIDTH_IN, 3.6), constrained_layout=True
+    )
+    for error, color, result in zip(profile_errors, profile_colors, results):
+        zoom_axis.plot(
+            x_line,
+            error,
+            color=color,
+            linewidth=1.4,
+            label=f"{result['vertices']} vertices",
+        )
+    zoom_axis.axhline(0.0, color="black", linewidth=0.7, linestyle="--")
+    zoom_axis.set_xlim(zoom_left, zoom_right)
+    zoom_axis.set_ylim(error_min - error_padding, error_max + error_padding)
+    zoom_axis.set_title(f"FEM − analytical along y = 0.5 at t = {T:g} (zoom)")
+    zoom_axis.set_xlabel("x")
+    zoom_axis.set_ylabel("Solution error")
+    zoom_axis.grid(False)
+    zoom_axis.legend(loc="best")
+    zoom_path = output_dir / "diffusion_profile_zoom.png"
+    apply_print_fonts(zoom_fig)
+    zoom_fig.savefig(zoom_path, dpi=200)
+    zoom_fig.savefig(zoom_path.with_suffix(".eps"), format="eps")
+    plt.close(zoom_fig)
 
     error_fields = [
         np.abs(
@@ -302,12 +318,16 @@ def run_verification(T: float, dt: float, output_dir: str | Path):
         color_max = 1.0
     color_levels = np.linspace(0.0, color_max, 25)
 
+    # Compact font sizes for this 2x2 panel so the plots dominate the figure.
+    title_pt, label_pt, tick_pt = 7.5, 7.0, 6.0
     fig, axes = plt.subplots(
-        2, 2, figsize=(11, 9), constrained_layout=True, sharex=True, sharey=True
+        2, 2, figsize=(A4_TEXT_WIDTH_IN, 5.8), constrained_layout=True,
     )
+    fig.get_layout_engine().set(w_pad=0.02, h_pad=0.02, wspace=0.04, hspace=0.04)
+    axes_grid = axes
     axes = axes.ravel()
     error_plot = None
-    for axis, result, error in zip(axes, results, error_fields):
+    for index, (axis, result, error) in enumerate(zip(axes, results, error_fields)):
         mesh = result["mesh_object"]
         triangulation = Triangulation(mesh.p[0], mesh.p[1], triangles=mesh.t.T)
         error_plot = axis.tricontourf(
@@ -321,27 +341,37 @@ def run_verification(T: float, dt: float, output_dir: str | Path):
         )
         axis.set_aspect("equal")
         axis.set_title(
-            f"{result['mesh']}: {result['vertices']:,} vertices\n"
-            f"max nodal error = {float(error.max()):.3e}"
+            f"{result['vertices']:,} vertices, max error = {float(error.max()):.2e}",
+            fontsize=title_pt,
+            pad=3,
         )
-        axis.set_xlabel("x")
-        axis.set_ylabel("y")
+        axis.set_xticks(np.linspace(0.0, 1.0, 6))
+        axis.set_yticks(np.linspace(0.0, 1.0, 6))
+        axis.tick_params(labelsize=tick_pt, length=2, pad=1.5)
+        axis.set_xlabel("x", fontsize=label_pt, labelpad=1)
+        axis.set_ylabel("y", fontsize=label_pt, labelpad=1)
 
     if error_plot is None:
         raise RuntimeError("No mesh error plots were generated.")
 
-    fig.colorbar(
+    colorbar = fig.colorbar(
         error_plot,
-        ax=axes.tolist(),
-        label=r"$|u_h-u_{\mathrm{exact}}|$",
-        shrink=0.88,
+        ax=axes_grid.ravel().tolist(),
+        shrink=0.9,
+        aspect=40,
+        pad=0.02,
+        ticks=np.linspace(0.0, color_max, 6),
+        format="%.1e",
     )
+    colorbar.set_label(r"$|u_h-u_{\mathrm{exact}}|$", fontsize=label_pt)
+    colorbar.ax.tick_params(labelsize=tick_pt, length=2)
     fig.suptitle(
-        f"Transient diffusion absolute error at t={T:g} "
-        f"(implicit Euler, mesh-dependent $\\Delta t$)"
+        f"Transient diffusion absolute error at t = {T:g} "
+        f"(implicit Euler, mesh-dependent $\\Delta t$)",
+        fontsize=title_pt + 0.5,
     )
     figure_path = output_dir / "diffusion_mesh_verification.png"
-    fig.savefig(figure_path, dpi=200)
+    fig.savefig(figure_path, dpi=300)
     eps_path = figure_path.with_suffix(".eps")
     fig.savefig(eps_path, format="eps")
     plt.close(fig)

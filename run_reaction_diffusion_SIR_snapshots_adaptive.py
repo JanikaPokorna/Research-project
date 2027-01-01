@@ -9,7 +9,7 @@ from matplotlib.collections import LineCollection
 import matplotlib.pyplot as plt
 from matplotlib.ticker import MaxNLocator
 from matplotlib.cm import ScalarMappable
-from matplotlib.colors import Normalize
+from matplotlib.colors import LogNorm, Normalize
 from matplotlib.tri import Triangulation
 import numpy as np
 from scipy.sparse import diags
@@ -30,6 +30,7 @@ from skfem.models.poisson import mass
 
 
 from mesh_utils import load_gmsh_tri_with_boundary_groups
+from plot_style import A4_TEXT_WIDTH_IN, apply_print_fonts, font_scale, print_fonts
 
 DEFAULT_T = 1000  # upper bound only: the run normally ends earlier via the stop criteria
 DEFAULT_DT = 1e-3
@@ -45,23 +46,20 @@ MAX_SNAPSHOTS = 20
 FIRST_SNAPSHOT_TIME = 0.0  # time of the first snapshot panel (0 = the initial condition)
 # Centres of the Gaussian bumps in the default initial_conditions below.
 DEFAULT_EPICENTERS = ((0.25, 0.5), (0.75, 0.5))
-# Snapshot figures are placed one per A4 page at the text width (21 cm minus
-# 2.5 cm margins); fonts are scaled so they print at these sizes in points.
-A4_TEXT_WIDTH_IN = 16.0 / 2.54
-PRINT_FONT_PT = {"title": 12.0, "label": 11.0, "ticks": 10.0}
+# Snapshot figures are placed one per portrait A4 page at the text width; fonts
+# come from plot_style so they print at the same size as in every other figure.
+LOG_SCALE_DECADES = 6  # depth of the log colour scale (color_scale="log")
 EPICENTER_STYLE = dict(
     s=28, c="#8e24aa", edgecolors="white", linewidths=0.8, zorder=4,
 )
 
 
 def snapshot_grid(n_panels: int) -> tuple[int, int]:
-    """(rows, cols) for n snapshot panels: 2x3 up to six, then a near-square grid."""
-    if n_panels <= 3:
-        return 1, n_panels
-    if n_panels <= 6:
-        return 2, 3
-    cols = int(np.ceil(np.sqrt(n_panels)))
-    return int(np.ceil(n_panels / cols)), cols
+    """(rows, cols) for n snapshot panels: two columns, so a portrait A4 page holds
+    up to six panels as a 3x2 grid (more panels add rows)."""
+    if n_panels <= 1:
+        return 1, 1
+    return int(np.ceil(n_panels / 2)), 2
 
 
 def initial_conditions(basis: Basis):
@@ -508,9 +506,19 @@ def plot_recovered_fraction_snapshots(
     output_dir: str | Path,
     output_prefix: str | None = None,
     epicenters=(),
+    color_scale: str = "linear",
 ):
     """Save S, I, R fraction panels; ``epicenters`` are (x, y) outbreak origins
-    drawn as a dot on every panel."""
+    drawn as a dot on every panel.
+
+    S, I and R share one colour range per run, set by the infected fraction:
+    ``color_scale="linear"`` spans 0 to the largest infected fraction rounded up to
+    0.05; larger S and R values get the top colour. ``color_scale="log"`` is for runs
+    where the fields barely leave their background (e.g. no transmission): it shows
+    I, R and the susceptible deficit 1 - S on a log scale LOG_SCALE_DECADES decades
+    below the largest infected fraction."""
+    if color_scale not in ("linear", "log"):
+        raise ValueError(f"color_scale must be 'linear' or 'log', not {color_scale!r}.")
     output_dir = Path(output_dir)
     epicenters = np.asarray(epicenters, dtype=float).reshape(-1, 2)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -553,37 +561,61 @@ def plot_recovered_fraction_snapshots(
         ("I", "Infected fraction", "magma"),
         ("R", "Recovered fraction", "cividis"),
     )
-    for name, label, cmap in fields:
-        field_values = compartment_fractions[name]
-        fraction_min = min(float(values.min()) for values in field_values)
-        fraction_max = max(float(values.max()) for values in field_values)
+    log_scale = color_scale == "log"
+    labels = {name: (label, f"{name} / (S + I + R)") for name, label, _ in fields}
+    for name, (label, _) in labels.items():
+        values = compartment_fractions[name]
+        fraction_min = min(float(v.min()) for v in values)
+        fraction_max = max(float(v.max()) for v in values)
         if fraction_min < -1e-10 or fraction_max > 1.0 + 1e-10:
             raise ValueError(
                 f"{label} outside [0, 1]: [{fraction_min:.6g}, {fraction_max:.6g}]."
             )
+    if log_scale:
+        # S sits near 1: show how far it has dropped, 1 - S, instead.
+        compartment_fractions["S"] = [1.0 - v for v in compartment_fractions["S"]]
+        labels["S"] = ("Susceptible deficit 1 - S", "1 - S / (S + I + R)")
 
+    # One colour scale for S, I and R of a run, taken from the infected fraction so the
+    # spread of the infection stays readable; larger S and R values get the top colour.
+    infected_max = max(float(v.max()) for v in compartment_fractions["I"])
+    exceeds_scale = {}
+    if log_scale:
+        color_max = max(infected_max, 1e-12)
+        # Values below the floor get the bottom colour (log of 0 is undefined).
+        color_min = color_max * 10.0 ** (-LOG_SCALE_DECADES)
+        norm = LogNorm(vmin=color_min, vmax=color_max)
+    else:
+        # Largest infected fraction shown, rounded up to 0.05.
         color_min = 0.0
-        if name == "I":
-            # The infected fraction rarely gets near 1: scale to the largest value
-            # shown, rounded up to 0.05, so all panels share one readable scale.
-            color_max = max(np.ceil(fraction_max * 20.0) / 20.0, 0.05)
+        color_max = max(np.ceil(infected_max * 20.0) / 20.0, 0.05)
+        norm = Normalize(vmin=color_min, vmax=color_max)
+    for name in ("S", "I", "R"):
+        exceeds_scale[name] = any(
+            float(v.max()) > color_max * (1 + 1e-9) for v in compartment_fractions[name]
+        )
+
+    for name, _, cmap in fields:
+        field_values = compartment_fractions[name]
+        label, colorbar_label = labels[name]
+        if log_scale:
+            color_levels = np.geomspace(color_min, color_max, 31)
         else:
-            color_max = 1.0
-        color_levels = np.linspace(color_min, color_max, 31)
+            color_levels = np.linspace(color_min, color_max, 31)
         # tricontourf leaves values exactly on the top level unfilled (e.g. S = 1 where
         # no one is infected yet); nudging the top level up keeps them in the last band.
         color_levels[-1] += 1e-9 * color_max
+        # Fields that never leave the background (e.g. R at t = 0) sit on the bottom level.
+        color_levels[0] -= 1e-9 * color_max
 
         n_panels = len(snapshots)
         rows, cols = snapshot_grid(n_panels)
-        fig_width = 3.2 * cols
-        # The figure is shrunk by A4_TEXT_WIDTH_IN / fig_width on the page; enlarge
-        # the fonts by the inverse so they print at PRINT_FONT_PT.
-        font_scale = max(fig_width / A4_TEXT_WIDTH_IN, 1.0)
-        font = {key: size * font_scale for key, size in PRINT_FONT_PT.items()}
+        # Exactly the A4 text width, so the figure prints at 100 % in portrait.
+        fig_width = A4_TEXT_WIDTH_IN
+        font = print_fonts(fig_width)
         # Bare maps, one shared colorbar, and the times listed once in the title.
         fig, axes = plt.subplots(
-            rows, cols, figsize=(fig_width, 2.7 * rows + 0.6),
+            rows, cols, figsize=(fig_width, 2.5 * rows + 0.9),
             constrained_layout=True, squeeze=False,
         )
         axes = axes.ravel()
@@ -594,10 +626,9 @@ def plot_recovered_fraction_snapshots(
             contour = ax.tricontourf(
                 triangulation,
                 # Clip round-off above the top level, which would otherwise be left unfilled.
-                np.clip(field_values[idx], color_min, color_max),
+                np.clip(field_values[idx], color_levels[0], color_max),
                 levels=color_levels,
-                vmin=color_min,
-                vmax=color_max,
+                norm=norm,
                 cmap=cmap,
             )
             ax.add_collection(
@@ -617,15 +648,27 @@ def plot_recovered_fraction_snapshots(
             ax.set_visible(False)
         if contour is not None:
             # Round tick values (0, 0.2, ... or 0, 0.05, ...), not the contour levels.
-            ticks = [tick for tick in MaxNLocator(nbins=5).tick_values(color_min, color_max)
-                     if color_min - 1e-12 <= tick <= color_max + 1e-12]
-            mappable = ScalarMappable(norm=Normalize(vmin=color_min, vmax=color_max), cmap=cmap)
+            if log_scale:
+                # One tick per decade, plus the top of the scale.
+                ticks = [10.0 ** k for k in range(int(np.ceil(np.log10(color_min))),
+                                                  int(np.floor(np.log10(color_max))) + 1)]
+                if not np.isclose(ticks[-1], color_max):
+                    ticks.append(color_max)
+            else:
+                ticks = [tick for tick in MaxNLocator(nbins=5).tick_values(color_min, color_max)
+                         if color_min - 1e-12 <= tick <= color_max + 1e-12]
+            mappable = ScalarMappable(norm=norm, cmap=cmap)
             colorbar = fig.colorbar(
                 mappable, ax=axes[:n_panels].tolist(), shrink=0.7, aspect=30,
+                # Arrow on top when some values lie above the scale (shown in the top colour).
+                extend="max" if exceeds_scale[name] else "neither",
             )
             colorbar.set_ticks(ticks)
-            colorbar.set_label(f"{name} / (S + I + R)", fontsize=font["label"],
-                               labelpad=6.0 * font_scale)
+            if log_scale:
+                colorbar.set_ticklabels([f"{tick:.2g}" for tick in ticks])
+                colorbar.ax.minorticks_off()
+            colorbar.set_label(colorbar_label, fontsize=font["label"],
+                               labelpad=6.0 * font_scale(fig_width))
             colorbar.ax.tick_params(labelsize=font["ticks"])
             # At most six times per line so the title fits above the panels.
             times = [f"{time:.2f}" for time, _, _, _ in snapshots]
@@ -651,7 +694,7 @@ def plot_recovered_fraction_snapshots(
 
         print(
             f"Saved {label.lower()} {n_panels}-panel plot to {fraction_path}; "
-            f"colour bar 0..{color_max:g}, ticks {[round(float(t), 3) for t in ticks]}."
+            f"colour bar {color_min:g}..{color_max:g}{' (log)' if log_scale else ''}, ticks {[round(float(t), 3) for t in ticks]}."
         )
 
 
@@ -678,7 +721,8 @@ def plot_snapshots(mesh, snapshots, output_dir: str | Path):
 
         rows, cols = snapshot_grid(len(snapshots))
         fig, axes = plt.subplots(
-            rows, cols, figsize=(5 * cols, 4 * rows), constrained_layout=True, squeeze=False
+            rows, cols, figsize=(A4_TEXT_WIDTH_IN, 2.8 * rows), constrained_layout=True,
+            squeeze=False,
         )
         axes = axes.ravel()
 
@@ -706,6 +750,7 @@ def plot_snapshots(mesh, snapshots, output_dir: str | Path):
         else:
             combined_name = f"reaction_diffusion_SIR_{field_name}_snapshots_adaptive.png"
         combined_path = output_dir / combined_name
+        apply_print_fonts(fig)
         fig.savefig(combined_path, dpi=200)
         plt.close(fig)
 
@@ -722,6 +767,7 @@ def plot_snapshots(mesh, snapshots, output_dir: str | Path):
             ax_single.set_aspect("equal")
             ax_single.set_title(f"{field_label} at t = {time:.3f}")
             fig_single.colorbar(contour, ax=ax_single, label=field_name)
+            apply_print_fonts(fig_single)
             fig_single.tight_layout()
             if field_name == "I":
                 image_name = f"adaptive_snapshot_{idx + 1:02d}.png"

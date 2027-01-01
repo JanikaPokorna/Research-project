@@ -11,6 +11,7 @@ from matplotlib.tri import Triangulation
 import numpy as np
 
 from mesh_utils import load_gmsh_tri_with_boundary_groups
+from plot_style import A4_TEXT_WIDTH_IN, apply_print_fonts
 
 DEFAULT_MESH = "hexagon_irregular_complex_very_refined.msh"
 DEFAULT_OUTPUT = "figures/nonuniform_diffusion_preview.png"
@@ -155,7 +156,7 @@ def plot_diffusion_field(
         core_width=core_width,
     )
 
-    fig, ax = plt.subplots(figsize=(8, 6.5), constrained_layout=True)
+    fig, ax = plt.subplots(figsize=(A4_TEXT_WIDTH_IN, 5.2), constrained_layout=True)
     triangulation = Triangulation(mesh.p[0], mesh.p[1], triangles=mesh.t.T)
     sc = ax.tripcolor(
         triangulation,
@@ -183,6 +184,7 @@ def plot_diffusion_field(
 
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
+    apply_print_fonts(fig)
     fig.savefig(output, dpi=220, bbox_inches="tight")
     eps_output = output.with_suffix(".eps")
     fig.savefig(eps_output, format="eps", bbox_inches="tight")
@@ -216,7 +218,7 @@ def plot_interface_profile(
         core_width=core_width,
     )
 
-    fig, ax = plt.subplots(figsize=(8, 4), constrained_layout=True)
+    fig, ax = plt.subplots(figsize=(A4_TEXT_WIDTH_IN, 3.4), constrained_layout=True)
     ax.plot(signed_distance, values, color="tab:blue", linewidth=2)
     ax.axvline(0.0, color="black", linewidth=0.8, linestyle="--")
     ax.set_xlabel("Signed distance from internal interface")
@@ -228,6 +230,7 @@ def plot_interface_profile(
 
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
+    apply_print_fonts(fig)
     fig.savefig(output, dpi=220)
     plt.close(fig)
     print(f"Saved interface diffusion profile to {output}")

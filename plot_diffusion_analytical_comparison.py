@@ -14,6 +14,7 @@ from run_diffusion_mesh_verification import (
     time_step_for_mesh,
 )
 from run_diffusion_transient import DEFAULT_T, run_simulation
+from plot_style import A4_TEXT_WIDTH_IN, apply_print_fonts
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -62,12 +63,15 @@ def plot_comparison(results, T: float, output_path: Path) -> None:
     solution_max = float(analytical.max())
     solution_levels = np.linspace(solution_min, solution_max, 31)
 
-    columns = 4
-    rows = (len(results) + 2 + columns - 1) // columns
+    # Two columns at the A4 text width: analytical solution and convergence on the
+    # top row, the per-mesh error maps below.
+    columns = 2
+    rows = 1 + (len(results) + columns - 1) // columns
     figure, axes = plt.subplots(
-        rows, columns, figsize=(19, 4.5 * rows), constrained_layout=True
+        rows, columns, figsize=(A4_TEXT_WIDTH_IN, 2.9 * rows + 0.4), constrained_layout=True
     )
     axes = axes.ravel()
+    error_axes = axes[2:2 + len(results)]
     analytical_plot = axes[0].contourf(
         x_grid,
         y_grid,
@@ -84,7 +88,7 @@ def plot_comparison(results, T: float, output_path: Path) -> None:
 
     error_plot = None
     for axis, (mesh_name, mesh, _, _), error, max_error in zip(
-        axes[1:1 + len(results)], results, mesh_errors, max_errors
+        error_axes, results, mesh_errors, max_errors
     ):
         triangulation = Triangulation(mesh.p[0], mesh.p[1], triangles=mesh.t.T)
         normalized_error = error / max_error if max_error > 0.0 else error
@@ -98,14 +102,13 @@ def plot_comparison(results, T: float, output_path: Path) -> None:
         )
         axis.set_title(
             f"{mesh_name.removesuffix('.msh')}\n"
-            f"{mesh.t.shape[1]} triangles, max error={max_error:.2e}",
-            fontsize=10,
+            f"{mesh.t.shape[1]} triangles\nmax error = {max_error:.2e}",
         )
         axis.set_aspect("equal")
         axis.set_xlabel("x")
         axis.set_ylabel("y")
 
-    convergence_axis = axes[1 + len(results)]
+    convergence_axis = axes[1]
     triangle_counts = [mesh.t.shape[1] for _, mesh, _, _ in results]
     convergence_axis.loglog(triangle_counts, max_errors, "o-", color="#B33A3A")
     convergence_axis.set_xticks(triangle_counts, [str(count) for count in triangle_counts])
@@ -114,6 +117,7 @@ def plot_comparison(results, T: float, output_path: Path) -> None:
     convergence_axis.set_ylabel("Maximum nodal error")
     convergence_axis.grid(True, which="both", alpha=0.3)
     for axis in axes[2 + len(results):]:
+        # Unused slot when there is an odd number of meshes.
         axis.set_visible(False)
 
     figure.colorbar(
@@ -125,12 +129,13 @@ def plot_comparison(results, T: float, output_path: Path) -> None:
     if error_plot is not None:
         figure.colorbar(
             error_plot,
-            ax=axes[1:1 + len(results)].tolist(),
+            ax=error_axes.tolist(),
             label=r"$|u_h-u|$ / maximum error for this mesh",
             shrink=0.85,
         )
-    figure.suptitle("Analytical solution and FEM errors across mesh refinements", fontsize=15)
+    figure.suptitle("Analytical solution and FEM errors across mesh refinements")
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    apply_print_fonts(figure)
     figure.savefig(output_path, dpi=220)
     eps_path = output_path.with_suffix(".eps")
     figure.savefig(eps_path, format="eps", bbox_inches="tight")

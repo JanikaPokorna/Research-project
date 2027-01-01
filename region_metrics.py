@@ -14,6 +14,8 @@ import numpy as np
 from scipy.sparse import coo_matrix, csr_matrix
 from scipy.sparse.csgraph import connected_components
 
+from plot_style import A4_TEXT_WIDTH_IN, apply_print_fonts
+
 INTERFACE_GROUP = "InternalInterface"
 
 
@@ -157,6 +159,7 @@ def plot_region_key(mesh, boundary_groups, output_path, capitals=None, outbreak_
     draw_region_key(ax, mesh, region_labels(mesh, boundary_groups), capitals, outbreak_regions)
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    apply_print_fonts(fig)
     fig.savefig(output_path, dpi=200)
     fig.savefig(output_path.with_suffix(".eps"), format="eps")
     plt.close(fig)
@@ -200,8 +203,10 @@ def plot_region_bands(
     )
     vmax = float(values.max()) if values.max() > 0 else 1.0
 
+    # Map above the bands, at the A4 text width.
     fig, (ax_map, ax_band) = plt.subplots(
-        1, 2, figsize=(14, 6), gridspec_kw={"width_ratios": [1, 1.6]}, constrained_layout=True
+        2, 1, figsize=(A4_TEXT_WIDTH_IN, 9.0), gridspec_kw={"height_ratios": [1.1, 1]},
+        constrained_layout=True,
     )
 
     draw_region_key(ax_map, mesh, history.labels, capitals, outbreak_regions)
@@ -226,6 +231,7 @@ def plot_region_bands(
 
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    apply_print_fonts(fig)
     fig.savefig(output_path, dpi=200)
     plt.close(fig)
     print(f"Saved region band plot ({metric}) to {output_path}")
@@ -264,7 +270,7 @@ def plot_region_comparison(history: RegionHistory, regions, output_path,
         "share": "Share of all infections (%)",
     }[metric]
 
-    fig, ax = plt.subplots(figsize=(7, 4.2), constrained_layout=True)
+    fig, ax = plt.subplots(figsize=(A4_TEXT_WIDTH_IN, 3.8), constrained_layout=True)
     for color, k in zip(COMPARISON_COLORS, regions):
         y = scale * values[:, k - 1]
         ax.plot(times, y, color=color, linewidth=2, label=f"Region {k}")
@@ -282,6 +288,7 @@ def plot_region_comparison(history: RegionHistory, regions, output_path,
 
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    apply_print_fonts(fig)
     fig.savefig(output_path, dpi=200)
     plt.close(fig)
     print(f"Saved region comparison ({metric}, regions {regions}) to {output_path}")

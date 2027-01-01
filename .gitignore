@@ -36,3 +36,6 @@ Thumbs.db
 *.tmp
 # Overnight run logs
 logs/
+
+# Large vector figures (regenerate locally)
+*.eps

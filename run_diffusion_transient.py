@@ -14,6 +14,7 @@ from skfem.element import ElementTriP1
 from skfem.models.poisson import laplace, mass
 
 from mesh_utils import load_gmsh_tri_with_boundary_groups
+from plot_style import A4_TEXT_WIDTH_IN, apply_print_fonts
 
 
 DEFAULT_T = 0.1
@@ -165,7 +166,8 @@ def plot_snapshots(mesh, snapshots, output_dir: str | Path):
     if np.isclose(vmin, vmax):
         vmax = vmin + 1e-12
 
-    fig, axes = plt.subplots(2, 3, figsize=(15, 8), constrained_layout=True)
+    # 3x2 grid at the A4 text width, one figure per portrait page.
+    fig, axes = plt.subplots(3, 2, figsize=(A4_TEXT_WIDTH_IN, 8.4), constrained_layout=True)
     axes = axes.ravel()
     for ax in axes:
         ax.set_axis_off()
@@ -184,6 +186,7 @@ def plot_snapshots(mesh, snapshots, output_dir: str | Path):
         ax.set_visible(False)
 
     combined_path = output_dir / "diffusion_snapshots.png"
+    apply_print_fonts(fig)
     fig.savefig(combined_path, dpi=200)
     plt.close(fig)
 
@@ -195,6 +198,7 @@ def plot_snapshots(mesh, snapshots, output_dir: str | Path):
         ax_single.set_aspect("equal")
         ax_single.set_title(f"u at t = {time:.3f}")
         fig_single.colorbar(contour, ax=ax_single, label="u")
+        apply_print_fonts(fig_single)
         fig_single.tight_layout()
         fig_single.savefig(output_dir / f"diffusion_snapshot_{idx + 1:02d}.png", dpi=200)
         plt.close(fig_single)
